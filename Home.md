@@ -8,12 +8,15 @@
 
 **Robots**
 
-```json
+```mongosh
 {
   "bsonType": "object",
   "required": ["name", "groupId", "model", "createdAt", "updatedAt"],
   "properties": {
     "name": { "bsonType": "string" },
+
+    "scanRadius": { "bsonType": "int" },
+    "weight": { "bsonType": "int" },
 
     "groupId": { "bsonType": "objectId" },
     "groupName": { "bsonType": "string" },
@@ -32,7 +35,7 @@
 
 **Groups**
 
-```json
+```mongosh
 {
   "bsonType": "object",
   "required": ["name", "status", "createdAt", "updatedAt"],
@@ -55,9 +58,7 @@
 
 **Events**
 
-Единый **журнал**: доменные события, **точки движения** (ранее отдельная коллекция tracks), **изменения количественных показателей** (дельты или пара «было → стало»), **визуальные наблюдения** с ссылкой на GridFS (ранее visual_logs). Так проще отвечать на вопросы «когда и почему» и строить аналитические запросы в одной таблице/коллекции.
-
-```json
+```mongosh
 {
   "bsonType": "object",
   "required": ["robotId", "type", "timestamp"],
@@ -115,8 +116,6 @@
 
     "prevTimestamp": { "bsonType": "date" },
 
-    "trackSeq": { "bsonType": ["int", "null"] },
-
     "metric": {
       "bsonType": "object",
       "properties": {
@@ -124,11 +123,6 @@
         "from": { "bsonType": ["double", "int", "null"] },
         "to": { "bsonType": ["double", "int", "null"] }
       }
-    },
-
-    "stateSnapshot": {
-      "bsonType": "object",
-      "additionalProperties": true
     },
 
     "gridFsFileId": { "bsonType": ["objectId", "null"] },
@@ -144,7 +138,7 @@
 
 **Tasks**
 
-```json
+```mongosh
 {
   "bsonType": "object",
   "required": ["groupId", "type", "taskStatus", "createdAt"],
@@ -191,7 +185,6 @@
             "bsonType": "object",
             "required": ["x", "y"],
             "properties": {
-              "order": { "bsonType": "int" },
               "x": { "bsonType": "int" },
               "y": { "bsonType": "int" }
             }
@@ -213,7 +206,7 @@
 
 **Obstacles**
 
-```json
+```mongosh
 {
   "bsonType": "object",
   "required": ["points", "minX", "maxX", "minY", "maxY", "createdAt"],
@@ -248,7 +241,7 @@
 
 ### 1. Robots
 
-Коллекция хранит **профиль робота**: имя, группу, модель, комментарии. Динамические данные (позиция, батарея, задача, скорость и т.д.) в документ не включаются — они задаются потоком **events** (дельты, срезы состояния на время `timestamp` или последнее значение по запросу).
+Коллекция хранит профиль робота: имя, группу, модель, комментарии.
 
 **Поля:**
 - **_id**: ObjectId (12 bytes)
@@ -289,20 +282,33 @@
 События: точки трека, изменения метрик, снимок с камеры. 
 
 **Поля:**
-- **_id**, **robotId**, **taskId**, **type**, **priority**, **message**, **timestamp**
-- **obstacleId** — для корреляции с препятствием
-- **position**, **target**, **speed** — для движения и нарушений скорости
-- **prevPosition**, **prevTimestamp** — предыдущая точка и время (для расчета скорости)
-- **metric** / **stateSnapshot** — количественные изменения или срез на момент времени
-- **gridFsFileId**, **description** — метаданные кадра `visual_capture`
+- **_id**: ObjectId (12 B)
+- **robotId**: ObjectId (12 B)
+- **taskId**: ObjectId (12 B)
+- **type**: string enum (~32 B)
+- **priority**: int (4 B)
+- **message**: string (~256 B, опционально)
+- **position**: {x, y} (16 B)
+- **prevPosition**: {x, y} (16 B, опционально)
+- **target**: {x, y} (16 B, опционально)
+- **speed**: double (8 B, опционально)
+- **prevTimestamp**: date (8 B, опционально)
+- **metric**: {key, from, to} (48 B, опционально)
+- **gridFsFileId**: ObjectId | null (12 B, опционально)
+- **description**: string (256 B, опционально)
+- **timestamp**: date (8 B)
+- **createdAt**: date (8 B)
 
-**Итого:** Event ≈ 380–480 bytes (зависит от заполненности опциональных полей)
+**Итого:** Event ≈ 360–460 bytes (зависит от заполненности опциональных полей)
 
 **Индексы:**
-- `(robotId ASC, timestamp DESC)`
-- `(type ASC, timestamp DESC)`
-- `(obstacleId ASC, timestamp DESC)`
-- `(position.x ASC, position.y ASC)`
+- `(robotId ASC, timestamp DESC)` — история событий робота
+- `(type ASC, timestamp DESC)` — фильтрация по типу
+- `(position.x ASC, position.y ASC)` — поиск по координатам
+- `(speed DESC)` — поиск нарушений скорости
+- `(gridFsFileId)` — связь с фотографиями
+- `(robotId ASC, "metric.key" ASC, timestamp DESC)` — история метрик (батарея и др.)
+- `(taskId ASC, timestamp DESC)` — события задачи
 
 ---
 
@@ -322,14 +328,13 @@
   - status: string enum (~32 bytes) (`assigned`, `working`, `completed`, `removed`)
 - **type**: string enum (~32 bytes) (`moveToTarget`, `patrol`, `scanRadius`, `custom`)
 - **taskDetails**: объект (зависит от type)
-  - **Порядок в массивах:** BSON-массивы в MongoDB сохраняют порядок вставки; при сериализации маршрута каждая точка дополняется полем **`order`** (или `pointOrder`), чтобы номер шага не зависел только от индекса в массиве при обмене данными с внешними системами.
   - Для `moveToTarget`:
     - targetPosition: объект
       - x: int (4 bytes)
       - y: int (4 bytes)
   - Для `patrol`:
     - route: массив объектов (8 bytes per point)
-      - Каждый элемент: {order: int, x: int (4 bytes), y: int (4 bytes)}
+      - Каждый элемент: {x: int (4 bytes), y: int (4 bytes)}
     - until: date (8 bytes)
   - Для `scanRadius`:
     - center: объект
@@ -347,7 +352,7 @@
 - **updatedAt**: date (8 bytes)
 
 **Итого:**  
-Task ≈ 376 + 60×10 + 8×250 + 512 = **3360 bytes**
+Task ≈ 376 + 60×10 + 8x250 + 512 = **3360 bytes**
 
 **Индексы:**
 - `(groupId ASC, taskStatus ASC)`
@@ -360,7 +365,7 @@ Task ≈ 376 + 60×10 + 8×250 + 512 = **3360 bytes**
 
 **Поля:**
 - **_id**: ObjectId (12 bytes)
-- **points**: вершины полигона; BSON сохраняет порядок элементов. Допустимы компактные пары `[x, y]` (~8 B на вершину) либо объекты `{ "pointOrder": int, "x": int, "y": int }`, если номер вершины должен быть явным в данных.
+- **points**:
 - **minX**: int (4 bytes)
 - **maxX**: int (4 bytes)
 - **minY**: int (4 bytes)
@@ -411,7 +416,7 @@ Obstacle ≈ 205 + 160 = **365 bytes**
 
 ### Оценка объёма данных
 
-- Robot ≈ 920 bytes (без телеметрии в документе)  
+- Robot ≈ 920 bytes
 - Group ≈ 700 bytes  
 - Event ≈ 380–480 bytes
 - Task ≈ 3360 bytes (10 роботов, 250 точек маршрута)  
@@ -556,105 +561,106 @@ $$
 
 ## Направление роста модели при увеличении количества объектов
 
-В данной модели только одна сущность — **Tasks** влияет на рост других типов данных. Увеличение числа задач приводит к пропорциональному росту потока **events** (точки движения, дельты метрик, доменные события, метаданные снимков) и объёма GridFS, тогда как увеличение числа роботов, групп или препятствий не порождает каскадного роста связанных коллекций.
+В данной модели только одна сущность — **Tasks** влияет на рост других типов данных. Увеличение числа задач приводит к пропорциональному росту events (точки движения, изменения метрик, события, метаданные снимков), тогда как увеличение числа роботов, групп или препятствий не вызывает такого эффекта.
 
 Создание одной задачи порождает записи в **events**:
   * старт, завершение, ошибки и смена статусов;
-  * изменения количественных показателей (`metric`, `battery_delta`, `stateSnapshot`);
-  * координаты, скорость и при необходимости порядковый номер точки (`trackSeq`);
+  * изменения количественных показателей (`metric`, `battery_delta`);
   * **visual_capture** со ссылкой на файл в GridFS.
 
-Сущности **Obstacles**, **Robots**, **Groups** увеличивают общий объём данных пропорционально своему числу, но не инициируют рост других типов сущностей.
+Obstacles, Robots, Groups: эти сущности вносят вклад в общий объём данных, но их количество не влияет на рост других типов данных
 
-Рост объёма при увеличении числа задач оценивается как линейный и пропорциональный числу записей в **events** и числу файлов в GridFS на одну миссию.
+Если прикинуть, сколько треков, событий и фотографий создаёт одна задача, то можно оценить рост модели при увеличении количества задач. Тогда рост получается линейный и пропорциональный количеству задач.
 ---
 
 ## Примеры данных
 
 ### Robots
 
-```json
+```mongosh
 {
-  "_id": { "$oid": "550e8400e29b41d4a716446655440002" },
+  "_id": ObjectId("550e8400e29b41d4a716446655440002"),
   "name": "Robot-001",
-  "groupId": { "$oid": "550e8400e29b41d4a716446655440001" },
+  "scanRadius": 50,
+  "weight": 150,
+  "groupId": ObjectId("550e8400e29b41d4a716446655440001"),
   "groupName": "Group-A",
   "model": "Scout-X1",
   "comments": "Regular patrol unit",
-  "createdAt": { "$date": "2024-01-15T09:00:00.000Z" },
-  "updatedAt": { "$date": "2024-01-15T10:30:00.000Z" }
+  "createdAt": new Date("2024-01-15T09:00:00Z"),
+  "updatedAt": new Date("2024-01-15T10:30:00Z")
 }
 ```
 
 ### Groups
 
-```json
+```mongosh
 {
-  "_id": { "$oid": "550e8400e29b41d4a716446655440001" },
+  "_id": ObjectId("550e8400e29b41d4a716446655440001"),
   "name": "Group-A",
   "description": "Patrol units",
   "status": "active",
-  "createdAt": { "$date": "2024-01-01T00:00:00.000Z" },
-  "updatedAt": { "$date": "2024-01-15T08:00:00.000Z" }
+  "createdAt": new Date("2024-01-01T00:00:00Z"),
+  "updatedAt": new Date("2024-01-15T08:00:00Z")
 }
 ```
 
 ### Tasks
 
-```json
+```mongosh
 {
-  "_id": { "$oid": "550e8400e29b41d4a716446655440007" },
+  "_id": ObjectId("550e8400e29b41d4a716446655440007"),
   "name": "Patrol Mission",
-  "groupId": { "$oid": "550e8400e29b41d4a716446655440003" },
+  "groupId": ObjectId("550e8400e29b41d4a716446655440003"),
   "groupName": "Group-B",
   "executionRobots": [
     {
-      "robotId": { "$oid": "550e8400e29b41d4a716446655440004" },
-      "assignedAt": { "$date": "2024-01-15T10:00:00.000Z" },
+      "robotId": ObjectId("550e8400e29b41d4a716446655440004"),
+      "assignedAt": new Date("2024-01-15T10:00:00Z"),
       "status": "working"
     },
     {
-      "robotId": { "$oid": "550e8400e29b41d4a716446655440005" },
-      "assignedAt": { "$date": "2024-01-15T10:05:00.000Z" },
+      "robotId": ObjectId("550e8400e29b41d4a716446655440005"),
+      "assignedAt": new Date("2024-01-15T10:05:00Z"),
       "status": "assigned"
     }
   ],
   "type": "patrol",
   "taskDetails": {
     "route": [
-      { "order": 1, "x": 0, "y": 0 },
-      { "order": 2, "x": 100, "y": 100 },
-      { "order": 3, "x": 200, "y": 50 },
-      { "order": 4, "x": 0, "y": 0 }
+      {"x": 0, "y": 0},
+      {"x": 100, "y": 100},
+      {"x": 200, "y": 50},
+      {"x": 0, "y": 0}
     ],
-    "until": { "$date": "2024-01-15T18:00:00.000Z" }
+    "until": new Date("2024-01-15T18:00:00Z")
   },
   "taskStatus": "active",
   "plannedRoute": {
     "points": [
-      { "order": 1, "x": 0, "y": 0 },
-      { "order": 2, "x": 100, "y": 100 },
-      { "order": 3, "x": 200, "y": 50 },
-      { "order": 4, "x": 0, "y": 0 }
+      { "x": 0, "y": 0 },
+      { "x": 100, "y": 100 },
+      { "x": 200, "y": 50 },
+      { "x": 0, "y": 0 }
     ]
   },
-  "startTime": { "$date": "2024-01-15T10:00:00.000Z" },
-  "createdAt": { "$date": "2024-01-15T09:30:00.000Z" },
-  "updatedAt": { "$date": "2024-01-15T10:30:00.000Z" }
+  "startTime": new Date("2024-01-15T10:00:00Z"),
+  "createdAt": new Date("2024-01-15T09:30:00Z"),
+  "updatedAt": new Date("2024-01-15T10:30:00Z")
 }
 ```
 
 ### Obstacles
 
-```json
+```mongosh
 {
-  "_id": { "$oid": "550e8400e29b41d4a716446655440017" },
+  "_id": ObjectId("550e8400e29b41d4a716446655440017"),
   "points": [
-    { "pointOrder": 1, "x": 50, "y": 50 },
-    { "pointOrder": 2, "x": 100, "y": 50 },
-    { "pointOrder": 3, "x": 100, "y": 100 },
-    { "pointOrder": 4, "x": 50, "y": 100 },
-    { "pointOrder": 5, "x": 50, "y": 50 }
+    { "x": 50, "y": 50 },
+    { "x": 100, "y": 50 },
+    { "x": 100, "y": 100 },
+    { "x": 50, "y": 100 },
+    { "x": 50, "y": 50 }
   ],
   "minX": 50,
   "maxX": 100,
@@ -662,55 +668,53 @@ $$
   "maxY": 100,
   "name": "Building Block A",
   "active": true,
-  "createdAt": { "$date": "2024-01-15T08:00:00.000Z" },
-  "updatedAt": { "$date": "2024-01-15T08:00:00.000Z" }
+  "createdAt": new Date("2024-01-15T08:00:00Z"),
+  "updatedAt": new Date("2024-01-15T08:00:00Z")
 }
 ```
 
 ### Events (`track_point`)
 
-```json
+```mongosh
 {
-  "_id": { "$oid": "550e8400e29b41d4a716446655440011" },
-  "robotId": { "$oid": "550e8400e29b41d4a716446655440004" },
-  "taskId": { "$oid": "550e8400e29b41d4a716446655440007" },
+  "_id": ObjectId("550e8400e29b41d4a716446655440011"),
+  "robotId": ObjectId("550e8400e29b41d4a716446655440004"),
+  "taskId": ObjectId("550e8400e29b41d4a716446655440007"),
   "type": "track_point",
-  "trackSeq": 42,
   "position": { "x": 100, "y": 200 },
   "prevPosition": { "x": 95, "y": 196 },
   "target": { "x": 150, "y": 250 },
   "speed": 5.5,
-  "timestamp": { "$date": "2024-01-15T10:30:00.000Z" },
-  "prevTimestamp": { "$date": "2024-01-15T10:29:55.000Z" }
+  "timestamp": new Date("2024-01-15T10:30:00Z"),
+  "prevTimestamp": new Date("2024-01-15T10:29:55Z")
 }
 ```
 
 ### Events (`metric_change`)
 
-```json
+```mongosh
 {
-  "robotId": { "$oid": "550e8400e29b41d4a716446655440004" },
-  "taskId": { "$oid": "550e8400e29b41d4a716446655440007" },
+  "robotId": ObjectId("550e8400e29b41d4a716446655440004"),
+  "taskId": ObjectId("550e8400e29b41d4a716446655440007"),
   "type": "metric_change",
   "metric": { "key": "battery_pct", "from": 72, "to": 71 },
-  "timestamp": { "$date": "2024-01-15T10:31:00.000Z" }
+  "timestamp": new Date("2024-01-15T10:31:00Z")
 }
 ```
 
 ### Events (`visual_capture`)
 
-```json
+```mongosh
 {
-  "_id": { "$oid": "550e8400e29b41d4a716446655440015" },
-  "robotId": { "$oid": "550e8400e29b41d4a716446655440004" },
-  "taskId": { "$oid": "550e8400e29b41d4a716446655440007" },
+  "_id": ObjectId("550e8400e29b41d4a716446655440015"),
+  "robotId": ObjectId("550e8400e29b41d4a716446655440004"),
+  "taskId": ObjectId("550e8400e29b41d4a716446655440007"),
   "type": "visual_capture",
-  "obstacleId": { "$oid": "550e8400e29b41d4a716446655440017" },
-  "gridFsFileId": { "$oid": "550e8400e29b41d4a716446655440014" },
+  "gridFsFileId": ObjectId("550e8400e29b41d4a716446655440014"),
   "position": { "x": 120, "y": 180 },
   "description": "Obstacle detected at checkpoint",
-  "timestamp": { "$date": "2024-01-15T10:45:00.000Z" },
-  "createdAt": { "$date": "2024-01-15T10:45:00.000Z" }
+  "timestamp": new Date("2024-01-15T10:45:00Z"),
+  "createdAt": new Date("2024-01-15T10:45:00Z")
 }
 ```
 
@@ -720,8 +724,13 @@ $$
 
 ### Список и фильтрация роботов
 
+**Условие:** Найти всех роботов группы GROUP_ID с весом менее 80.
+
 ```mongosh
-db.robots.find({ groupId: ObjectId("…") }).sort({ updatedAt: -1 });
+db.robots.find({
+  groupId: ObjectId("GROUP_ID"),
+  weight: { $lt: 80 }
+}).sort({ updatedAt: -1 });
 ```
 
 * Запросов: 1
@@ -734,11 +743,11 @@ db.robots.find({ groupId: ObjectId("…") }).sort({ updatedAt: -1 });
 
 ```mongosh
 db.robots.findOne({ _id: ObjectId("…") });
-db.events.find({ robotId: ObjectId("…") }).sort({ timestamp: -1 }).limit(500);
+db.events.find({ robotId: ObjectId("…") }).sort({ timestamp: -1 }).limit(1);
 ```
 
 * Запросов: 2
-* Сложность: O(log |robots|) + O(log |events| + k)
+* Сложность: O(log |robots|) + O(log |events|)
 * Коллекции: robots, events
 
 ---
@@ -754,8 +763,8 @@ db.tasks.insertOne({
   executionRobots: [],
   plannedRoute: {
     points: [
-      { order: 1, x: 0, y: 0 },
-      { order: 2, x: 10, y: 10 }
+      { x: 0, y: 0 },
+      { x: 10, y: 10 }
     ]
   },
   createdAt: ISODate("2024-01-15T09:30:00Z"),
@@ -781,9 +790,9 @@ db.tasks.updateOne(
 );
 ```
 
-* Запросов: 2 (или больше, если при назначении в **events** добавляются записи `task_start` по каждому роботу)
+* Запросов: 2
 * Сложность: O(log |tasks| + |robots_group|)
-* Коллекции: tasks; опционально events
+* Коллекции: tasks;
 
 ---
 
@@ -817,61 +826,7 @@ db.tasks.find(
 
 ---
 
-### Добавление новой точки траектории с записью скорости
-
-```mongosh
-// Параметры новой точки
-const robotId = ObjectId("ROBOT_ID");
-const taskId = ObjectId("TASK_ID");
-const newX = 110;
-const newY = 205;
-const newTime = ISODate("2024-01-15T10:30:05Z");
-
-// Получаем предыдущую точку
-const prev = db.events.findOne(
-  { robotId: robotId, type: "track_point" },
-  { position: 1, timestamp: 1 },
-  { sort: { timestamp: -1 } }
-);
-
-// Вычисляем скорость (клетки/с, евклидова метрика)
-let speed = 0;
-let prevPos = null;
-let prevTime = null;
-
-if (prev) {
-  prevPos = prev.position;
-  prevTime = prev.timestamp;
-  const dx = newX - prevPos.x;
-  const dy = newY - prevPos.y;
-  const distance = Math.sqrt(dx * dx + dy * dy);  // евклидово расстояние
-  const dt = (newTime - prevTime) / 1000;  // разница в секундах
-  speed = dt > 0 ? distance / dt : 0;
-}
-
-// Вставляем новую точку
-db.events.insertOne({
-  robotId: robotId,
-  taskId: taskId,
-  type: "track_point",
-  position: { x: newX, y: newY },
-  prevPosition: prevPos,
-  speed: speed,
-  timestamp: newTime,
-  prevTimestamp: prevTime,
-  createdAt: new Date()
-});
-```
-
-* Запросов: 2 (поиск предыдущей точки + вставка)
-* Сложность: O(log |events|) + O(1)
-* Коллекции: events
-
----
-
 ## Найти всех роботов, которые приблизились к препятствию А ближе чем на Н клеток
-
-Сначала получаем параметры препятствия A, затем ищем роботов в радиусе N:
 
 ```mongosh
 // Шаг 1: Получаем координаты препятствия A
@@ -890,7 +845,7 @@ db.events.distinct(
 );
 ```
 
-* Запросов: 2 (поиск препятствия + поиск роботов)
+* Запросов: 2
 * Сложность: O(log |obstacles|) + O(log |events|)
 * Коллекции: obstacles, events
 
@@ -940,13 +895,14 @@ CREATE TABLE robots (
     name VARCHAR(128),                       -- ~128 B
     group_id UUID REFERENCES groups(id),     -- 16 B
     model VARCHAR(128),                      -- ~128 B
+    weight INT,                              -- 4 B
     comments VARCHAR(512),                   -- 512 B
     created_at TIMESTAMP,                    -- 8 B
     updated_at TIMESTAMP                     -- 8 B
 );
 ```
 
-Итого: ≈ 820 B (телеметрия и позиция — только в `events`)
+Итого: ≈ 824 B 
 
 ---
 
@@ -958,7 +914,7 @@ CREATE TABLE events (
     id UUID PRIMARY KEY,              -- 16 B
     robot_id UUID REFERENCES robots(id), -- 16 B
     task_id UUID REFERENCES tasks(id),    -- 16 B
-    type VARCHAR(32),                 -- 32 B
+    type VARCHAR(32),                 -- ~32 B
     priority INT,                     -- 4 B
     message VARCHAR(256),             -- ~256 B
     pos_x INT,                        -- 4 B
@@ -1613,10 +1569,13 @@ created_at: 2026-04-08 12:00:00
 
 ### Список и фильтрация роботов
 
+**Условие:** Найти всех роботов группы GROUP_ID с весом менее 80.
+
 ```sql
 SELECT *
 FROM robots
 WHERE group_id = 'GROUP_ID'
+  AND weight < 80
 ORDER BY updated_at DESC;
 ```
 
@@ -1870,7 +1829,7 @@ $$
 
 | № | Юзкейс | NoSQL (запросы/коллекции) | SQL (запросы/таблицы) | NoSQL сложность | SQL сложность | Комментарий |
 |---|--------|---------------------------|----------------------|-----------------|---------------|-------------|
-| 1 | Список и фильтрация роботов | 1 запрос / 1 коллекция (robots) | 1 запрос / 1 таблица (robots) | O(log \|robots\|) | O(log \|robots\|) | Эквивалентно |
+| 1 | Список и фильтрация роботов | 1 запрос / robots | 1 запрос / robots | O(log \|robots\|) | O(log \|robots\|) | Эквивалентно |
 | 2 | Детали робота + телеметрия/визуал | 2 запроса / robots, events | 2 запроса / robots, events | O(log \|robots\|) + O(log \|events\|) | O(log \|robots\|) + O(log \|events\|) | Один тип потока вместо visual_logs + tracks |
 | 3 | Назначение задачи группе роботов | 2 запроса / tasks (+ опц. events) | 2 запроса / tasks, task_robots (+ опц. events) | O(\|robots_group\|) | O(log \|robots\| + \|robots_group\|) | Текущая задача не дублируется в robots |
 | 4 | Получение задачи и назначенных роботов | 1 запрос / 1 коллекция (tasks) | 1 запрос / 3 таблицы (tasks, task_robots, robots) | O(log \|tasks\|) | O(log \|tasks\| + R_task * log \|robots\|) | В SQL сложность растет с числом роботов R_task из-за JOINов |
